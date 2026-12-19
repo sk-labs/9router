@@ -40,7 +40,7 @@ export default {
     textIcon: "GW",
     website: "https://github.com/zexadev/gemini-web2api-go",
     notice: {
-      text: "Built in — 9Router runs the Gemini Web engine (gemini-web2api-go) itself and creates the connection automatically. Just add a Google account cookie below to unlock 4 Hydrogen, thinking, image/music/canvas, and (paid account) 4 Neon / 4 Carbon / video. Without cookies, gemini-3.6-flash and gemini-3.5-flash-lite work anonymously. No Google API key needed.",
+      text: "Built in — 9Router runs the Gemini Web engine (gemini-web2api-go) itself. Add Google accounts below; each becomes a connection in 9Router's account pool (rotation, priority, cooldowns), and proxies assigned from Proxy Pools are used for that account automatically. Accounts unlock 4 Hydrogen, thinking, image/music/canvas, and (paid) 4 Neon / 4 Carbon / video. The anonymous connection serves gemini-3.6-flash and gemini-3.5-flash-lite with no cookie. No Google API key needed.",
     },
   },
   category: "freeTier",

@@ -21,6 +21,19 @@ export class GeminiWebExecutor extends DefaultExecutor {
   buildUrl(model, stream, urlIndex = 0, credentials = null) {
     return `${resolveGeminiWebHost(credentials)}/v1/chat/completions`;
   }
+
+  async execute(args) {
+    // Built-in instances run on loopback and apply the connection's
+    // 9Router proxy assignment themselves for Google egress (synced by
+    // the sidecar manager). Applying 9Router's fetch proxy to the
+    // loopback call as well would proxy localhost through that proxy.
+    // External servers keep normal 9Router proxy behaviour.
+    const host = resolveGeminiWebHost(args.credentials);
+    if (/^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])([:/]|$)/.test(host)) {
+      args = { ...args, proxyOptions: null };
+    }
+    return super.execute(args);
+  }
 }
 
 export default GeminiWebExecutor;

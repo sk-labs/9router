@@ -4,14 +4,18 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import PropTypes from "prop-types";
 import { Button, Badge, Card, Input, Toggle } from "@/shared/components";
 
-// Built-in Gemini Web: 9Router runs gemini-web2api-go itself (downloaded,
-// auto-started, connection auto-created). The only thing the user supplies
-// is Google account cookies, managed here against the sidecar's cookie pool.
+// Built-in Gemini Web, integrated with 9Router's own systems:
+//  - each Google account is a normal connection below (account pool,
+//    rotation, priority, cooldowns, testing all native);
+//  - proxies come from 9Router Proxy Pools — assign one to a connection
+//    in its settings and it is synced into that account's engine;
+//  - one anonymous connection is always available with no cookie.
+// This card only adds accounts and shows engine instance status.
 export default function GeminiWebCard({ onConnectionChanged }) {
   const [status, setStatus] = useState(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState("");
-  const [label, setLabel] = useState("");
+  const [name, setName] = useState("");
   const [cookie, setCookie] = useState("");
   const [authuser, setAuthuser] = useState("0");
   const pollRef = useRef(null);
@@ -37,13 +41,13 @@ export default function GeminiWebCard({ onConnectionChanged }) {
     return () => clearInterval(pollRef.current);
   }, [refresh]);
 
-  const act = async (name, fn) => {
-    setBusy(name);
+  const act = async (actionName, fn) => {
+    setBusy(actionName);
     setError("");
     try {
       await fn();
-      const data = await refresh();
-      if (data?.connectionId) onConnectionChanged?.();
+      await refresh();
+      onConnectionChanged?.();
     } catch (e) {
       setError(e.message);
     } finally {
@@ -61,46 +65,28 @@ export default function GeminiWebCard({ onConnectionChanged }) {
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
   });
 
-  const addCookie = () => act("addCookie", async () => {
-    const res = await fetch("/api/gemini-web/cookies", {
+  const addAccount = () => act("addAccount", async () => {
+    const res = await fetch("/api/gemini-web/accounts", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ label, cookie, authuser: Number(authuser) || 0 }),
+      body: JSON.stringify({ name, cookie, authuser: Number(authuser) || 0 }),
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
     setCookie("");
-    setLabel("");
+    setName("");
   });
 
-  const cookieAction = (id, action) => act(`${action}-${id}`, async () => {
-    const res = action === "delete"
-      ? await fetch(`/api/gemini-web/cookies/${id}`, { method: "DELETE" })
-      : await fetch(`/api/gemini-web/cookies/${id}`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ action }),
-        });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  });
-
-  const cookies = status?.cookies?.items || [];
-  const running = status?.running;
-  const healthBadge = (health) => {
-    if (health === "ok") return <Badge variant="success">healthy</Badge>;
-    if (health === "dead") return <Badge variant="error">cookie expired</Badge>;
-    if (health === "disabled") return <Badge variant="default">disabled</Badge>;
-    return <Badge variant="default">not checked yet</Badge>;
-  };
+  const instances = status?.instances || [];
+  const anyRunning = instances.some((i) => i.running);
 
   return (
     <Card>
       <div className="mb-1 flex flex-wrap items-center gap-3">
         <h2 className="text-lg font-semibold">Built-in Gemini Web</h2>
-        {status && (running
-          ? <Badge variant="success">running{status.version ? ` · v${status.version}` : ""}</Badge>
-          : <Badge variant="error">stopped</Badge>)}
+        {status && (anyRunning
+          ? <Badge variant="success">engine running · v{status.bundledVersion}</Badge>
+          : <Badge variant="error">engine stopped</Badge>)}
         {status?.downloading && (
           <Badge variant="default">downloading engine… {status.downloadProgress}%</Badge>
         )}
@@ -112,23 +98,19 @@ export default function GeminiWebCard({ onConnectionChanged }) {
             disabled={!status || status.disabledByEnv || busy === "setEnabled"}
             onChange={(enabled) => postAction("setEnabled", { enabled })}
           />
-          {running ? (
-            <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => postAction("restart")}>
-              {busy === "restart" ? "Restarting…" : "Restart"}
-            </Button>
-          ) : (
-            <Button size="sm" disabled={!!busy || status?.disabledByEnv} onClick={() => postAction("start")}>
-              {busy === "start" ? "Starting…" : "Start"}
-            </Button>
-          )}
+          <Button size="sm" variant="secondary" disabled={!!busy || status?.disabledByEnv} onClick={() => postAction("restart")}>
+            {busy === "restart" ? "Restarting…" : "Restart engine"}
+          </Button>
         </div>
       </div>
       <p className="mb-4 text-xs leading-relaxed text-text-muted">
-        9Router runs the Gemini Web engine (gemini-web2api-go) for you — nothing to install or
-        start separately. The connection below is created automatically; clients use their single
-        9Router API key with <code>gemini-web/&lt;model&gt;</code>. Without cookies you get the two
-        anonymous Flash models. Add a Google account cookie to unlock Hydrogen, thinking, image,
-        music and canvas — a paid/Ultra account also unlocks Neon, Carbon and video.
+        9Router runs the Gemini Web engine (gemini-web2api-go) itself — nothing to install or
+        start separately, and clients use their single 9Router API key with{" "}
+        <code>gemini-web/&lt;model&gt;</code>. Each Google account you add becomes a normal
+        connection below, so 9Router&apos;s account pool rotates across accounts with priority and
+        cooldowns. Assign a proxy from <strong>Proxy Pools</strong> in a connection&apos;s
+        settings and it is used for that account&apos;s Google traffic automatically. The
+        anonymous connection works with no cookie (Flash models only).
       </p>
 
       {status?.disabledByEnv && (
@@ -139,47 +121,33 @@ export default function GeminiWebCard({ onConnectionChanged }) {
       {(error || status?.lastError) && (
         <p className="mb-3 break-words text-xs text-red-500">{error || status.lastError}</p>
       )}
-      {running && status.models?.length > 0 && (
-        <p className="mb-4 text-xs text-text-muted">
-          Available now: {status.models.join(", ")}
-        </p>
-      )}
 
-      <h3 className="mb-2 text-sm font-semibold">
-        Google account cookies{status?.cookies ? ` (${status.cookies.enabled}/${status.cookies.total} enabled)` : ""}
-      </h3>
-      {cookies.length === 0 ? (
-        <p className="mb-3 text-xs text-text-muted">No cookies yet — running anonymously.</p>
-      ) : (
-        <div className="mb-3 flex flex-col gap-2">
-          {cookies.map((c) => (
-            <div key={c.id} className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/20 px-3 py-2">
-              <span className="text-sm font-medium">{c.label || `Account #${c.id}`}</span>
-              {healthBadge(c.health)}
+      {instances.length > 0 && (
+        <div className="mb-4 flex flex-col gap-2">
+          {instances.map((inst) => (
+            <div key={inst.key} className="flex flex-wrap items-center gap-2 rounded-lg border border-accent/20 px-3 py-2">
+              <span className="text-sm font-medium">{inst.name}</span>
+              {inst.running
+                ? <Badge variant="success">running</Badge>
+                : <Badge variant="error">stopped</Badge>}
               <span className="text-xs text-text-muted">
-                {c.cookie_count} cookies{c.has_osid ? "" : " · missing OSID"}
-                {c.authuser ? ` · /u/${c.authuser}` : ""}
-                {c.last_error ? ` · ${c.last_error}` : ""}
+                {inst.kind === "anonymous" ? "no cookie" : "Google account"}
+                {inst.proxyAssigned ? " · proxy assigned" : " · direct"}
+                {inst.models?.length ? ` · ${inst.models.length} models` : ""}
+                {inst.lastError ? ` · ${inst.lastError}` : ""}
               </span>
-              <div className="ml-auto flex gap-2">
-                <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => cookieAction(c.id, "toggle")}>
-                  {c.status === "enabled" ? "Disable" : "Enable"}
-                </Button>
-                <Button size="sm" variant="secondary" disabled={!!busy} onClick={() => cookieAction(c.id, "delete")}>
-                  Delete
-                </Button>
-              </div>
             </div>
           ))}
         </div>
       )}
 
+      <h3 className="mb-2 text-sm font-semibold">Add Google account</h3>
       <div className="flex flex-col gap-3">
         <div className="flex flex-col gap-3 sm:flex-row">
           <Input
-            label="Label (optional)"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
+            label="Account name"
+            value={name}
+            onChange={(e) => setName(e.target.value)}
             placeholder="me@gmail.com"
             className="flex-1"
           />
@@ -207,20 +175,13 @@ export default function GeminiWebCard({ onConnectionChanged }) {
             On gemini.google.com (signed in), open DevTools → Network, click any request, and copy
             the full <code>cookie</code> request header — it must include <code>OSID</code> and{" "}
             <code>SAPISID</code>. Firefox export lasts longest; Chrome cookies often die within
-            ~30 minutes. The cookie is stored only in the built-in engine&apos;s local database and
-            is never shown again.
+            ~30 minutes. Add as many accounts as you like — each becomes its own connection below.
+            The cookie is stored server-side only and never shown again.
           </p>
         </div>
-        <div className="flex gap-2">
-          <Button disabled={!cookie.trim() || !!busy || !running} onClick={addCookie}>
-            {busy === "addCookie" ? "Adding…" : "Add cookie"}
-          </Button>
-          <Button
-            variant="secondary"
-            disabled={!!busy || !running || cookies.length === 0}
-            onClick={() => postAction("checkCookies")}
-          >
-            {busy === "checkCookies" ? "Checking…" : "Check cookies"}
+        <div>
+          <Button disabled={!cookie.trim() || !!busy || !status?.enabled} onClick={addAccount}>
+            {busy === "addAccount" ? "Adding account…" : "Add account"}
           </Button>
         </div>
       </div>

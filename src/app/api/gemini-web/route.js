@@ -4,7 +4,6 @@ import {
   startGeminiWebSidecar,
   stopGeminiWebSidecar,
   setGeminiWebEnabled,
-  checkGeminiWebCookies,
 } from "@/lib/geminiWeb/manager.js";
 
 // Built-in Gemini Web sidecar control. Dashboard-authenticated by the
@@ -34,9 +33,6 @@ export async function POST(request) {
         break;
       case "setEnabled":
         await setGeminiWebEnabled(enabled === true);
-        break;
-      case "checkCookies":
-        await checkGeminiWebCookies();
         break;
       default:
         return NextResponse.json({ error: `Unknown action: ${action}` }, { status: 400 });

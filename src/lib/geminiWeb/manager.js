@@ -1,21 +1,31 @@
-// Built-in Gemini Web sidecar — 9Router owns the whole lifecycle of the
-// gemini-web2api-go server so users never run it separately:
+// Built-in Gemini Web — integrated with 9Router's own systems instead of
+// duplicating the engine's admin panel:
 //
-//   1. downloads the pinned upstream release binary into DATA_DIR/bin
-//      (SHA-256 verified against the release SHA256SUMS.txt, same pattern
-//      as the cloudflared download in lib/tunnel),
-//   2. spawns it bound to 127.0.0.1 with generated API key + admin token
-//      (env-only, never argv), data under DATA_DIR/gemini-web,
-//   3. auto-creates/refreshes the "Gemini Web (built-in)" provider
-//      connection pointing at it,
-//   4. proxies cookie-pool management to its admin API for the dashboard.
+//   * Accounts are normal 9Router provider connections. Adding a Google
+//     account creates a "gemini-web" connection (cookie stored in
+//     providerSpecificData, never returned to clients); 9Router's account
+//     pool handles rotation, priority, cooldowns, health and testing.
+//     Each account connection gets its own gemini-web2api-go engine
+//     instance (own port + DB under DATA_DIR/gemini-web/instances/<id>),
+//     because upstream has no per-request account pinning — the
+//     connection IS the account. One extra anonymous instance/connection
+//     is always available with no cookie at all.
+//   * Proxies are 9Router Proxy Pools. Assign a pool (or a connection
+//     proxy URL) to the connection in the usual connection settings; the
+//     reconciler syncs it into that account's engine, which is where
+//     Google egress actually happens. The executor bypasses 9Router's
+//     fetch-proxy for loopback engine hosts so the proxy is not applied
+//     twice.
+//   * The engine binary (pinned upstream release, SHA-256 verified) is
+//     downloaded into DATA_DIR/bin like cloudflared, spawned bound to
+//     127.0.0.1 with generated keys passed via env (never argv), and
+//     stopped with 9Router. A reconciler keeps instances in sync with
+//     connections: create/edit/disable/delete and proxy changes apply
+//     within seconds, no restart needed.
 //
-// Users only paste Google cookies in the Gemini Web provider page.
-// Clients keep using their single 9Router API key.
-//
-// Overrides: GEMINI_WEB_SIDECAR=0 disables auto-start,
+// Overrides: GEMINI_WEB_SIDECAR=0 disables everything,
 // GEMINI_WEB_BINARY_PATH uses an existing binary (no download),
-// GEMINI_WEB_PORT pins the first port tried.
+// GEMINI_WEB_PORT pins the anonymous instance's first port tried.
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -27,6 +37,7 @@ import {
   getProviderConnections,
   createProviderConnection,
   updateProviderConnection,
+  getProxyPoolById,
 } from "@/lib/localDb";
 
 export const GEMINI_WEB_VERSION = "4.37.0";
@@ -37,26 +48,26 @@ const BIN_NAME = IS_WINDOWS ? "gemini-web2api-go.exe" : "gemini-web2api-go";
 const BIN_PATH = path.join(BIN_DIR, BIN_NAME);
 const VERSION_FILE = path.join(BIN_DIR, "gemini-web2api-go.version");
 const STATE_DIR = path.join(DATA_DIR, "gemini-web");
-const STATE_FILE = path.join(STATE_DIR, "state.json");
-const CONFIG_FILE = path.join(STATE_DIR, "config.json");
-const DB_FILE = path.join(STATE_DIR, "gemini.db");
-const PID_FILE = path.join(STATE_DIR, "sidecar.pid");
-const MANAGED_MARKER = "gemini-web-sidecar";
+const INSTANCES_DIR = path.join(STATE_DIR, "instances");
+const GLOBAL_STATE_FILE = path.join(STATE_DIR, "state.json");
+export const MANAGED_ANON = "gemini-web-sidecar";
+export const MANAGED_ACCOUNT = "gemini-web-account";
 const DEFAULT_PORT = 8083;
 const HEALTH_TIMEOUT_MS = 20000;
+const RECONCILE_MS = 10000;
 
 // Survive Next.js hot reload / multiple route bundles.
 const g = globalThis.__geminiWebSidecar ??= {
-  child: null,
-  adopted: false,
+  instances: new Map(), // key ("anonymous" | connectionId) -> instance
   starting: null,
+  reconciling: null,
+  reconcileTimer: null,
   intentionalStop: false,
-  restartTimer: null,
-  restartAttempts: 0,
   download: { downloading: false, progress: 0 },
   lastError: null,
   logs: [],
-  state: null,
+  enabled: null,
+  exitHookRegistered: false,
 };
 
 function logLine(line) {
@@ -74,31 +85,28 @@ export function assetName(platform = os.platform(), arch = os.arch()) {
   return `gemini-web2api-go_v${GEMINI_WEB_VERSION}_${osPart}_${archPart}${platform === "win32" ? ".exe" : ""}`;
 }
 
-function loadState() {
-  if (g.state) return g.state;
-  let saved = {};
-  try {
-    saved = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
-  } catch { /* first run */ }
-  g.state = {
-    apiKey: saved.apiKey || `sk-gemini-${crypto.randomBytes(24).toString("hex")}`,
-    adminToken: saved.adminToken || crypto.randomBytes(32).toString("hex"),
-    port: Number(process.env.GEMINI_WEB_PORT) || saved.port || DEFAULT_PORT,
-    enabled: saved.enabled !== false,
-  };
-  saveState();
-  return g.state;
-}
-
-function saveState() {
-  fs.mkdirSync(STATE_DIR, { recursive: true });
-  fs.writeFileSync(STATE_FILE, JSON.stringify(g.state, null, 2), { mode: 0o600 });
-  try { fs.chmodSync(STATE_FILE, 0o600); } catch { /* windows */ }
-}
-
 function sidecarDisabledByEnv() {
   return process.env.GEMINI_WEB_SIDECAR === "0";
 }
+
+function loadEnabled() {
+  if (g.enabled !== null) return g.enabled;
+  try {
+    g.enabled = JSON.parse(fs.readFileSync(GLOBAL_STATE_FILE, "utf8")).enabled !== false;
+  } catch {
+    g.enabled = true;
+  }
+  return g.enabled;
+}
+
+function saveEnabled() {
+  fs.mkdirSync(STATE_DIR, { recursive: true });
+  fs.writeFileSync(GLOBAL_STATE_FILE, JSON.stringify({ enabled: g.enabled }, null, 2), { mode: 0o600 });
+}
+
+const sha256 = (text) => crypto.createHash("sha256").update(text || "").digest("hex");
+
+// ---------- binary download (same pattern as cloudflared) ----------
 
 async function downloadToFile(url, dest) {
   const res = await fetch(url, { redirect: "follow" });
@@ -174,6 +182,39 @@ export async function ensureBinary() {
   }
 }
 
+// ---------- instances ----------
+
+function instanceDir(key) {
+  return path.join(INSTANCES_DIR, key);
+}
+
+function loadInstanceState(key) {
+  const dir = instanceDir(key);
+  let saved = {};
+  try {
+    saved = JSON.parse(fs.readFileSync(path.join(dir, "state.json"), "utf8"));
+  } catch { /* first run */ }
+  const state = {
+    apiKey: saved.apiKey || `sk-gemini-${crypto.randomBytes(24).toString("hex")}`,
+    adminToken: saved.adminToken || crypto.randomBytes(32).toString("hex"),
+    port: saved.port || null,
+    cookieHash: saved.cookieHash || null,
+    proxyHash: saved.proxyHash || null,
+  };
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "state.json"), JSON.stringify(state, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(path.join(dir, "state.json"), 0o600); } catch { /* windows */ }
+  return state;
+}
+
+function saveInstanceState(inst) {
+  fs.writeFileSync(
+    path.join(instanceDir(inst.key), "state.json"),
+    JSON.stringify(inst.state, null, 2),
+    { mode: 0o600 },
+  );
+}
+
 async function fetchHealth(port, timeoutMs = 2000) {
   try {
     const res = await fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(timeoutMs) });
@@ -207,164 +248,224 @@ function portFree(port) {
   });
 }
 
-async function pickPort(state) {
-  for (let port = state.port; port < state.port + 20; port++) {
-    if (await verifyOurServer(port, state.apiKey)) return { port, adopt: true };
+async function pickPort(inst, firstPort) {
+  for (let port = firstPort; port < firstPort + 50; port++) {
+    if (await verifyOurServer(port, inst.state.apiKey)) return { port, adopt: true };
     if (await portFree(port)) return { port, adopt: false };
   }
-  throw new Error(`No free port for built-in Gemini Web near ${state.port}`);
+  throw new Error(`No free port for Gemini Web instance ${inst.key} near ${firstPort}`);
 }
 
-async function ensureConnection(state) {
-  const baseUrl = `http://127.0.0.1:${state.port}`;
-  const connections = await getProviderConnections({ provider: "gemini-web" });
-  const managed = connections.find((c) => c.providerSpecificData?.managedBy === MANAGED_MARKER);
-  const providerSpecificData = { baseUrl, managedBy: MANAGED_MARKER };
-  if (managed) {
-    if (managed.apiKey !== state.apiKey
-      || managed.providerSpecificData?.baseUrl !== baseUrl
-      || managed.isActive === false) {
-      await updateProviderConnection(managed.id, {
-        apiKey: state.apiKey,
-        providerSpecificData: { ...managed.providerSpecificData, ...providerSpecificData },
-        isActive: true,
-        testStatus: "active",
-      });
-    }
-    return managed.id;
-  }
-  const created = await createProviderConnection({
-    provider: "gemini-web",
-    authType: "apikey",
-    name: "Gemini Web (built-in)",
-    apiKey: state.apiKey,
-    providerSpecificData,
-    testStatus: "active",
+async function adminFetch(inst, pathname, options = {}) {
+  const res = await fetch(`http://127.0.0.1:${inst.state.port}${pathname}`, {
+    ...options,
+    headers: {
+      Authorization: `Bearer ${inst.state.adminToken}`,
+      ...(options.body ? { "Content-Type": "application/json" } : {}),
+      ...(options.headers || {}),
+    },
+    signal: AbortSignal.timeout(15000),
   });
-  return created?.id || null;
+  const data = await res.json().catch(() => null);
+  if (!res.ok) throw new Error(data?.error || `Gemini Web admin API HTTP ${res.status}`);
+  return data;
 }
 
-function scheduleRestart() {
-  if (g.intentionalStop || sidecarDisabledByEnv()) return;
-  const state = loadState();
-  if (!state.enabled) return;
-  const delay = Math.min(30000, 2000 * 2 ** g.restartAttempts);
-  g.restartAttempts += 1;
-  logLine(`restarting in ${Math.round(delay / 1000)}s (attempt ${g.restartAttempts})`);
-  clearTimeout(g.restartTimer);
-  g.restartTimer = setTimeout(() => {
-    startGeminiWebSidecar().catch((e) => logLine(`restart failed: ${e.message}`));
-  }, delay);
-  g.restartTimer.unref?.();
+// Sync the account's single cookie into its engine (replace pool when the
+// connection's cookie changed). Anonymous instances keep an empty pool.
+async function syncCookie(inst, connection) {
+  // Anonymous instance: leave its pool alone (may hold migrated cookies).
+  if (inst.key === "anonymous") return;
+  const cookie = connection?.providerSpecificData?.geminiCookie || "";
+  const hash = sha256(cookie);
+  if (inst.state.cookieHash === hash) return;
+  const pool = await adminFetch(inst, "/admin/api/cookies");
+  for (const item of pool.items || []) {
+    await adminFetch(inst, `/admin/api/cookies/${item.id}`, { method: "DELETE" });
+  }
+  if (cookie) {
+    await adminFetch(inst, "/admin/api/cookies", {
+      method: "POST",
+      body: JSON.stringify({
+        label: connection.name || "",
+        cookie,
+        authuser: Number(connection.providerSpecificData?.geminiAuthuser) || 0,
+      }),
+    });
+  }
+  inst.state.cookieHash = hash;
+  saveInstanceState(inst);
+  logLine(`${inst.key}: cookie synced`);
 }
 
-export async function startGeminiWebSidecar() {
-  if (g.starting) return g.starting;
-  g.starting = (async () => {
-    const state = loadState();
-    if (sidecarDisabledByEnv() || !state.enabled) {
-      return { running: false, reason: sidecarDisabledByEnv() ? "disabled by GEMINI_WEB_SIDECAR=0" : "disabled" };
-    }
-    if (g.child && !g.child.killed && await fetchHealth(state.port)) {
-      return { running: true, port: state.port };
-    }
-    g.intentionalStop = false;
-    g.lastError = null;
+// Sync the connection's 9Router proxy assignment (Proxy Pool or direct
+// connection proxy URL) into the engine's proxy pool — Google egress is
+// from the engine, so that is where the proxy must live.
+async function desiredProxyUrl(connection) {
+  const psd = connection?.providerSpecificData || {};
+  if (psd.proxyPoolId) {
+    const pool = await getProxyPoolById(psd.proxyPoolId).catch(() => null);
+    if (pool?.isActive && pool.proxyUrl) return pool.proxyUrl.trim();
+    return "";
+  }
+  if (psd.connectionProxyEnabled && psd.connectionProxyUrl) {
+    return psd.connectionProxyUrl.trim();
+  }
+  return "";
+}
 
-    const { port, adopt } = await pickPort(state);
-    if (port !== state.port) {
-      state.port = port;
-      saveState();
-    }
-    if (adopt) {
-      // A previous 9Router run left the sidecar alive — reuse it.
-      g.adopted = true;
-      logLine(`adopted running sidecar on 127.0.0.1:${port}`);
-      await ensureConnection(state);
-      return { running: true, port, adopted: true };
-    }
+async function syncProxy(inst, connection) {
+  const url = await desiredProxyUrl(connection);
+  const hash = sha256(url);
+  if (inst.state.proxyHash === hash) return;
+  const pool = await adminFetch(inst, "/admin/api/proxies");
+  for (const item of pool.items || []) {
+    await adminFetch(inst, `/admin/api/proxies/${item.id}`, { method: "DELETE" });
+  }
+  if (url) {
+    await adminFetch(inst, "/admin/api/proxies", {
+      method: "POST",
+      body: JSON.stringify({ name: "9router-proxy-pool", url, weight: 1 }),
+    });
+  }
+  inst.state.proxyHash = hash;
+  saveInstanceState(inst);
+  logLine(`${inst.key}: proxy ${url ? "synced from 9Router proxy assignment" : "cleared (direct)"}`);
+}
 
+async function startInstance(key, connection) {
+  let inst = g.instances.get(key);
+  if (!inst) {
+    inst = {
+      key,
+      child: null,
+      adopted: false,
+      state: loadInstanceState(key),
+      restartAttempts: 0,
+      restartTimer: null,
+      lastError: null,
+    };
+    g.instances.set(key, inst);
+  }
+  if (inst.child && !inst.child.killed && await fetchHealth(inst.state.port)) {
+    await syncCookie(inst, connection);
+    await syncProxy(inst, connection);
+    return inst;
+  }
+  if (inst.adopted && await verifyOurServer(inst.state.port, inst.state.apiKey)) {
+    await syncCookie(inst, connection);
+    await syncProxy(inst, connection);
+    return inst;
+  }
+
+  const firstPort = inst.state.port
+    || (key === "anonymous"
+      ? Number(process.env.GEMINI_WEB_PORT) || DEFAULT_PORT
+      : DEFAULT_PORT + 1 + (g.instances.size));
+  const { port, adopt } = await pickPort(inst, firstPort);
+  if (port !== inst.state.port) {
+    inst.state.port = port;
+    saveInstanceState(inst);
+  }
+  if (adopt) {
+    inst.adopted = true;
+    logLine(`${key}: adopted running engine on 127.0.0.1:${port}`);
+  } else {
     const binary = await ensureBinary();
-    fs.mkdirSync(STATE_DIR, { recursive: true });
-    fs.writeFileSync(CONFIG_FILE, JSON.stringify({
+    const dir = instanceDir(key);
+    const configFile = path.join(dir, "config.json");
+    const dbFile = path.join(dir, "gemini.db");
+    fs.writeFileSync(configFile, JSON.stringify({
       host: "127.0.0.1",
-      port: state.port,
-      db_path: DB_FILE,
+      port,
+      db_path: dbFile,
       admin_enabled: true,
     }, null, 2), { mode: 0o600 });
 
-    const child = spawn(binary, ["-config", CONFIG_FILE, "-port", String(state.port), "-db", DB_FILE], {
-      cwd: STATE_DIR,
+    const child = spawn(binary, ["-config", configFile, "-port", String(port), "-db", dbFile], {
+      cwd: dir,
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
       env: {
         ...process.env,
-        API_KEY: state.apiKey,
-        ADMIN_TOKEN: state.adminToken,
+        API_KEY: inst.state.apiKey,
+        ADMIN_TOKEN: inst.state.adminToken,
       },
     });
-    g.child = child;
-    g.adopted = false;
-    // Last-resort cleanup if the host process exits without running the
-    // initializeApp signal handlers (e.g. dev-server worker teardown).
+    inst.child = child;
+    inst.adopted = false;
+    try { fs.writeFileSync(path.join(dir, "sidecar.pid"), String(child.pid)); } catch { /* ignore */ }
+
     if (!g.exitHookRegistered) {
       g.exitHookRegistered = true;
       process.once("exit", () => {
-        try { g.child?.kill("SIGTERM"); } catch { /* already gone */ }
+        for (const i of g.instances.values()) {
+          try { i.child?.kill("SIGTERM"); } catch { /* already gone */ }
+        }
       });
     }
-    try { fs.writeFileSync(PID_FILE, String(child.pid)); } catch { /* ignore */ }
 
     const onData = (buf) => {
       for (const line of String(buf).split("\n")) {
-        // Never echo secrets: upstream masks its key, but stay defensive.
-        if (line.includes(state.apiKey) || line.includes(state.adminToken)) continue;
-        logLine(line);
+        if (line.includes(inst.state.apiKey) || line.includes(inst.state.adminToken)) continue;
+        if (line.includes("Listening:") || line.includes("Cookie:") || line.includes("Models:")) {
+          logLine(`${key}: ${line.trim()}`);
+        }
       }
     };
     child.stdout.on("data", onData);
     child.stderr.on("data", onData);
     child.on("exit", (code, signal) => {
-      logLine(`sidecar exited (code=${code} signal=${signal})`);
-      if (g.child === child) g.child = null;
-      try { fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
+      logLine(`${key}: engine exited (code=${code} signal=${signal})`);
+      if (inst.child === child) inst.child = null;
+      try { fs.unlinkSync(path.join(dir, "sidecar.pid")); } catch { /* ignore */ }
       if (!g.intentionalStop) {
-        g.lastError = `sidecar exited (code=${code} signal=${signal})`;
-        scheduleRestart();
+        inst.lastError = `engine exited (code=${code} signal=${signal})`;
+        scheduleReconcile(2000 * 2 ** Math.min(inst.restartAttempts++, 4));
       }
     });
     child.on("error", (error) => {
-      g.lastError = error.message;
-      logLine(`sidecar spawn error: ${error.message}`);
+      inst.lastError = error.message;
+      logLine(`${key}: spawn error: ${error.message}`);
     });
 
     const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+    let healthy = false;
     while (Date.now() < deadline) {
-      if (await verifyOurServer(state.port, state.apiKey)) {
-        g.restartAttempts = 0;
-        logLine(`ready on http://127.0.0.1:${state.port}`);
-        await ensureConnection(state);
-        return { running: true, port: state.port };
-      }
-      if (!g.child) break;
+      if (await verifyOurServer(port, inst.state.apiKey)) { healthy = true; break; }
+      if (!inst.child) break;
       await new Promise((r) => setTimeout(r, 400));
     }
-    throw new Error(g.lastError || "Built-in Gemini Web did not become healthy in time");
-  })().catch((error) => {
-    g.lastError = error.message;
-    logLine(`start failed: ${error.message}`);
-    throw error;
-  }).finally(() => {
-    g.starting = null;
-  });
-  return g.starting;
+    if (!healthy) throw new Error(inst.lastError || `Gemini Web instance ${key} did not become healthy`);
+    inst.restartAttempts = 0;
+    inst.lastError = null;
+    logLine(`${key}: ready on http://127.0.0.1:${port}`);
+  }
+
+  await syncCookie(inst, connection);
+  await syncProxy(inst, connection);
+  await syncConnectionEndpoint(inst, connection);
+  return inst;
 }
 
-export async function stopGeminiWebSidecar() {
-  g.intentionalStop = true;
-  clearTimeout(g.restartTimer);
-  const child = g.child;
-  g.child = null;
+// Point the 9Router connection at its engine instance (key + base URL are
+// generated here, never typed by the user).
+async function syncConnectionEndpoint(inst, connection) {
+  if (!connection) return;
+  const baseUrl = `http://127.0.0.1:${inst.state.port}`;
+  if (connection.apiKey === inst.state.apiKey
+    && connection.providerSpecificData?.baseUrl === baseUrl) return;
+  await updateProviderConnection(connection.id, {
+    apiKey: inst.state.apiKey,
+    providerSpecificData: { ...connection.providerSpecificData, baseUrl },
+    testStatus: "active",
+  });
+}
+
+async function stopInstance(inst, { removeDir = false } = {}) {
+  clearTimeout(inst.restartTimer);
+  const child = inst.child;
+  inst.child = null;
   if (child && !child.killed) {
     child.kill("SIGTERM");
     await Promise.race([
@@ -374,102 +475,210 @@ export async function stopGeminiWebSidecar() {
     if (!child.killed) {
       try { child.kill("SIGKILL"); } catch { /* already gone */ }
     }
-  } else if (g.adopted) {
-    // Adopted process: stop it via the pid file so "Stop" means stop.
+  } else if (inst.adopted) {
     try {
-      const pid = Number(fs.readFileSync(PID_FILE, "utf8").trim());
+      const pid = Number(fs.readFileSync(path.join(instanceDir(inst.key), "sidecar.pid"), "utf8").trim());
       if (pid > 0) process.kill(pid, "SIGTERM");
     } catch { /* already gone */ }
   }
-  g.adopted = false;
-  try { fs.unlinkSync(PID_FILE); } catch { /* ignore */ }
+  inst.adopted = false;
+  if (removeDir) {
+    g.instances.delete(inst.key);
+    try { fs.rmSync(instanceDir(inst.key), { recursive: true, force: true }); } catch { /* ignore */ }
+  }
+}
+
+async function ensureAnonymousConnection() {
+  const connections = await getProviderConnections({ provider: "gemini-web" });
+  const existing = connections.find((c) => c.providerSpecificData?.managedBy === MANAGED_ANON);
+  if (existing) return existing;
+  return createProviderConnection({
+    provider: "gemini-web",
+    authType: "apikey",
+    name: "Gemini Web (built-in, anonymous)",
+    apiKey: "pending",
+    providerSpecificData: { managedBy: MANAGED_ANON },
+    testStatus: "active",
+  });
+}
+
+// One-time migration from the first built-in version (single engine at
+// DATA_DIR/gemini-web/gemini.db with its cookie pool): that DB becomes the
+// anonymous instance's DB so existing cookies keep working.
+function migrateLegacySingleInstance() {
+  const legacyDb = path.join(STATE_DIR, "gemini.db");
+  const anonDir = instanceDir("anonymous");
+  const anonDb = path.join(anonDir, "gemini.db");
+  try {
+    if (!fs.existsSync(legacyDb) || fs.existsSync(anonDb)) return;
+    fs.mkdirSync(anonDir, { recursive: true });
+    // Preserve legacy keys/port if the old state file still has them.
+    try {
+      const legacy = JSON.parse(fs.readFileSync(GLOBAL_STATE_FILE, "utf8"));
+      if (legacy.apiKey && !fs.existsSync(path.join(anonDir, "state.json"))) {
+        fs.writeFileSync(path.join(anonDir, "state.json"), JSON.stringify({
+          apiKey: legacy.apiKey,
+          adminToken: legacy.adminToken,
+          port: legacy.port || DEFAULT_PORT,
+          cookieHash: null,
+          proxyHash: null,
+        }, null, 2), { mode: 0o600 });
+      }
+    } catch { /* fresh keys are fine */ }
+    fs.renameSync(legacyDb, anonDb);
+    for (const suffix of ["-wal", "-shm"]) {
+      try { fs.renameSync(legacyDb + suffix, anonDb + suffix); } catch { /* none */ }
+    }
+    logLine("migrated legacy single-instance DB to anonymous instance");
+  } catch (error) {
+    logLine(`legacy migration failed: ${error.message}`);
+  }
+}
+
+// Keep engine instances in sync with 9Router connections.
+export async function reconcileGeminiWeb() {
+  if (g.reconciling) return g.reconciling;
+  g.reconciling = (async () => {
+    if (sidecarDisabledByEnv() || !loadEnabled()) return;
+    g.intentionalStop = false;
+
+    migrateLegacySingleInstance();
+    const anonConnection = await ensureAnonymousConnection();
+    await startInstance("anonymous", anonConnection).catch((e) => {
+      g.lastError = e.message;
+      logLine(`anonymous: start failed: ${e.message}`);
+    });
+
+    const connections = await getProviderConnections({ provider: "gemini-web" });
+    const accounts = connections.filter(
+      (c) => c.providerSpecificData?.managedBy === MANAGED_ACCOUNT,
+    );
+    const wanted = new Set(["anonymous"]);
+    for (const connection of accounts) {
+      if (connection.isActive === false) continue;
+      wanted.add(connection.id);
+      await startInstance(connection.id, connection).catch((e) => {
+        logLine(`${connection.name}: start failed: ${e.message}`);
+        const inst = g.instances.get(connection.id);
+        if (inst) inst.lastError = e.message;
+      });
+    }
+    // Stop instances whose connection was disabled or deleted; deleting
+    // the connection also deletes its engine data (cookie copy included).
+    for (const inst of [...g.instances.values()]) {
+      if (wanted.has(inst.key)) continue;
+      const stillExists = accounts.some((c) => c.id === inst.key);
+      logLine(`${inst.key}: stopping (${stillExists ? "connection disabled" : "connection deleted"})`);
+      await stopInstance(inst, { removeDir: !stillExists });
+    }
+  })().catch((error) => {
+    g.lastError = error.message;
+    logLine(`reconcile failed: ${error.message}`);
+  }).finally(() => {
+    g.reconciling = null;
+  });
+  return g.reconciling;
+}
+
+function scheduleReconcile(delay = RECONCILE_MS) {
+  clearTimeout(g.reconcileTimer);
+  g.reconcileTimer = setTimeout(() => {
+    reconcileGeminiWeb().finally(() => scheduleReconcile());
+  }, delay);
+  g.reconcileTimer.unref?.();
+}
+
+export async function startGeminiWebSidecar() {
+  if (sidecarDisabledByEnv() || !loadEnabled()) {
+    return { running: false, reason: sidecarDisabledByEnv() ? "disabled by GEMINI_WEB_SIDECAR=0" : "disabled" };
+  }
+  await reconcileGeminiWeb();
+  scheduleReconcile();
+  return { running: true };
+}
+
+export async function stopGeminiWebSidecar() {
+  g.intentionalStop = true;
+  clearTimeout(g.reconcileTimer);
+  for (const inst of [...g.instances.values()]) {
+    await stopInstance(inst);
+  }
   return { running: false };
 }
 
 export async function setGeminiWebEnabled(enabled) {
-  const state = loadState();
-  state.enabled = enabled === true;
-  saveState();
-  if (state.enabled) return startGeminiWebSidecar();
+  g.enabled = enabled === true;
+  saveEnabled();
+  if (g.enabled) return startGeminiWebSidecar();
   return stopGeminiWebSidecar();
 }
 
-async function adminFetch(pathname, options = {}) {
-  const state = loadState();
-  const res = await fetch(`http://127.0.0.1:${state.port}${pathname}`, {
-    ...options,
-    headers: {
-      Authorization: `Bearer ${state.adminToken}`,
-      ...(options.body ? { "Content-Type": "application/json" } : {}),
-      ...(options.headers || {}),
-    },
-    signal: AbortSignal.timeout(15000),
-  });
-  const data = await res.json().catch(() => null);
-  if (!res.ok) {
-    throw new Error(data?.error || `Gemini Web admin API HTTP ${res.status}`);
-  }
-  return data;
-}
-
-export async function getGeminiWebStatus() {
-  const state = loadState();
-  const health = await fetchHealth(state.port, 1500);
-  let cookies = null;
-  if (health) {
-    try {
-      cookies = await adminFetch("/admin/api/cookies");
-    } catch { /* admin unreachable — status still useful */ }
-  }
-  const connections = await getProviderConnections({ provider: "gemini-web" }).catch(() => []);
-  const managed = connections.find((c) => c.providerSpecificData?.managedBy === MANAGED_MARKER);
-  return {
-    enabled: state.enabled && !sidecarDisabledByEnv(),
-    disabledByEnv: sidecarDisabledByEnv(),
-    running: !!health,
-    version: health?.version || null,
-    bundledVersion: GEMINI_WEB_VERSION,
-    port: state.port,
-    baseUrl: `http://127.0.0.1:${state.port}`,
-    models: health?.models || [],
-    cookies: cookies
-      ? { total: cookies.total, enabled: cookies.enabled, items: cookies.items }
-      : null,
-    connectionId: managed?.id || null,
-    downloading: g.download.downloading,
-    downloadProgress: g.download.progress,
-    lastError: g.lastError,
-    logs: g.logs.slice(-20),
-  };
-}
-
-export async function listGeminiWebCookies() {
-  return adminFetch("/admin/api/cookies");
-}
-
-export async function addGeminiWebCookie({ label, cookie, note, authuser }) {
+// Add a Google account: creates a normal 9Router connection (the account
+// pool then owns rotation/cooldowns) and starts its engine instance.
+export async function addGeminiWebAccount({ name, cookie, authuser }) {
   if (!cookie || typeof cookie !== "string" || !cookie.trim()) {
     throw new Error("Cookie string is required");
   }
-  return adminFetch("/admin/api/cookies", {
-    method: "POST",
-    body: JSON.stringify({
-      label: (label || "").trim(),
-      cookie: cookie.trim(),
-      note: (note || "").trim(),
-      authuser: Number(authuser) || 0,
-    }),
+  if (!loadEnabled() || sidecarDisabledByEnv()) {
+    throw new Error("Built-in Gemini Web is disabled");
+  }
+  const connection = await createProviderConnection({
+    provider: "gemini-web",
+    authType: "apikey",
+    name: (name || "").trim() || "Gemini Web account",
+    apiKey: "pending",
+    providerSpecificData: {
+      managedBy: MANAGED_ACCOUNT,
+      geminiCookie: cookie.trim(),
+      geminiAuthuser: Number(authuser) || 0,
+      connectionProxyEnabled: false,
+      connectionProxyUrl: "",
+      connectionNoProxy: "",
+    },
+    testStatus: "unknown",
   });
+  await reconcileGeminiWeb();
+  const inst = g.instances.get(connection.id);
+  const health = inst ? await fetchHealth(inst.state.port, 1500) : null;
+  return {
+    connectionId: connection.id,
+    name: connection.name,
+    running: !!health,
+    models: health?.models || [],
+    error: inst?.lastError || null,
+  };
 }
 
-export async function deleteGeminiWebCookie(id) {
-  return adminFetch(`/admin/api/cookies/${encodeURIComponent(id)}`, { method: "DELETE" });
-}
-
-export async function toggleGeminiWebCookie(id) {
-  return adminFetch(`/admin/api/cookies/${encodeURIComponent(id)}/toggle`, { method: "POST" });
-}
-
-export async function checkGeminiWebCookies() {
-  return adminFetch("/admin/api/cookies/check-all", { method: "POST" });
+export async function getGeminiWebStatus() {
+  const connections = await getProviderConnections({ provider: "gemini-web" }).catch(() => []);
+  const byId = new Map(connections.map((c) => [c.id, c]));
+  const anon = connections.find((c) => c.providerSpecificData?.managedBy === MANAGED_ANON);
+  const instances = [];
+  for (const inst of g.instances.values()) {
+    const connection = inst.key === "anonymous" ? anon : byId.get(inst.key);
+    const health = inst.state.port ? await fetchHealth(inst.state.port, 1200) : null;
+    instances.push({
+      key: inst.key,
+      connectionId: connection?.id || null,
+      name: connection?.name || inst.key,
+      kind: inst.key === "anonymous" ? "anonymous" : "account",
+      running: !!health,
+      version: health?.version || null,
+      port: inst.state.port,
+      models: health?.models || [],
+      proxyAssigned: !!(connection?.providerSpecificData?.proxyPoolId
+        || connection?.providerSpecificData?.connectionProxyUrl),
+      lastError: inst.lastError,
+    });
+  }
+  return {
+    enabled: loadEnabled() && !sidecarDisabledByEnv(),
+    disabledByEnv: sidecarDisabledByEnv(),
+    bundledVersion: GEMINI_WEB_VERSION,
+    downloading: g.download.downloading,
+    downloadProgress: g.download.progress,
+    instances,
+    lastError: g.lastError,
+    logs: g.logs.slice(-20),
+  };
 }
