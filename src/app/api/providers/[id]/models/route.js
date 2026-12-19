@@ -3,7 +3,7 @@ import { getProviderConnectionById } from "@/models";
 import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/shared/constants/providers";
 import { GEMINI_CONFIG, ZED_HOSTED_CONFIG } from "@/lib/oauth/constants/oauth";
 import { refreshGoogleToken, refreshCodexToken, updateProviderCredentials } from "@/sse/services/tokenRefresh";
-import { resolveOllamaLocalHost } from "open-sse/config/providers.js";
+import { resolveOllamaLocalHost, resolveGeminiWebHost } from "open-sse/config/providers.js";
 import { getModelsByProviderId } from "open-sse/config/providerModels.js";
 import { ANTIGRAVITY_IDE_BASE_URL, ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_IDE_VERSION } from "open-sse/providers/shared.js";
 import { resolveKiroModels } from "open-sse/services/kiroModels.js";
@@ -598,6 +598,33 @@ const PROVIDER_MODELS_CONFIG = {
         warning: result.warning || "Grok CLI returned no live models; using static catalog.",
       };
     },
+  },
+  // Gemini Web: the live catalogue depends on the gemini-web2api-go
+  // server's cookie pool (anonymous = 2 models), so always ask the
+  // connection's own host and enrich ids with the static names/kinds.
+  "gemini-web": {
+    customResolver: async (connection) => {
+      const host = resolveGeminiWebHost(connection);
+      try {
+        const response = await fetch(`${host}/v1/models`, {
+          method: "GET",
+          headers: { Authorization: `Bearer ${connection.apiKey}` },
+        });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        const live = parseOpenAIStyleModels(await response.json());
+        const staticById = new Map(getStaticProviderModels("gemini-web").map((m) => [m.id, m]));
+        const models = live
+          .filter((m) => m?.id)
+          .map((m) => ({ ...staticById.get(m.id), ...m, name: staticById.get(m.id)?.name || m.name || m.id }));
+        if (models.length) return { models };
+        throw new Error("empty model list");
+      } catch (error) {
+        return {
+          models: getStaticProviderModels("gemini-web"),
+          warning: `Could not reach Gemini Web server at ${host} (${error.message}); showing the full static catalog — models your server cannot serve will error when called.`,
+        };
+      }
+    }
   },
   "ollama-local": {
     customResolver: async (connection) => {

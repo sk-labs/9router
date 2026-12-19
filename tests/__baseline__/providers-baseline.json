@@ -1304,9 +1304,10 @@
     "authType": "cookie"
   },
   "gemini-web": {
-    "baseUrl": "https://gemini.google.com/app",
+    "baseUrl": "http://localhost:8083/v1/chat/completions",
+    "validateUrl": "http://localhost:8083/v1/models",
     "format": "openai",
-    "authType": "cookie"
+    "timeoutMs": 300000
   },
   "muse-web": {
     "baseUrl": "https://muse.ai",

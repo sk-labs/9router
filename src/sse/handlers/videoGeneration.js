@@ -222,7 +222,7 @@ export async function handleVideoCreate(request, action) {
  * Jobs are account-bound upstream, so no cross-account rotation here: the
  * caller pins the creating account via `x-connection-id` (returned on create).
  */
-export async function handleVideoGet(request, requestId) {
+export async function handleVideoGet(request, requestId, content = false) {
   const authError = await requireValidApiKey(request);
   if (authError) return authError;
 
@@ -241,6 +241,7 @@ export async function handleVideoGet(request, requestId) {
   const result = await handleVideoProxyCore({
     provider,
     requestId,
+    content,
     credentials: refreshedCredentials,
     signal: request.signal,
     log,
@@ -255,10 +256,11 @@ export async function handleVideoGet(request, requestId) {
   });
 
   if (result.success) {
-    await clearAccountError(credentials.connectionId, credentials, null);
+    if (!content) await clearAccountError(credentials.connectionId, credentials, null);
     return withConnectionHeader(result.response, credentials.connectionId);
   }
 
+  if (content) return result.response;
   await markAccountUnavailable(
     credentials.connectionId, result.status, sanitizeSecrets(result.error, refreshedCredentials), provider, null
   );

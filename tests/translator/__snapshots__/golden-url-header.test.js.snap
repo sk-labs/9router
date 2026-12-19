@@ -2167,8 +2167,8 @@ exports[`GOLDEN buildUrl (default executor providers) > gemini → url (stream +
 
 exports[`GOLDEN buildUrl (default executor providers) > gemini-web → url (stream + non-stream) 1`] = `
 {
-  "nonStream": "https://gemini.google.com/app",
-  "stream": "https://gemini.google.com/app",
+  "nonStream": "http://localhost:8083/v1/chat/completions",
+  "stream": "http://localhost:8083/v1/chat/completions",
 }
 `;
 

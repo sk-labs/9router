@@ -216,6 +216,33 @@ const minimaxApiPricing = {
 };
 
 export const PROVIDER_PRICING = {
+  // Gemini Web (self-hosted gemini-web2api-go) — free web access; never
+  // inherit the paid Gemini API rates MODEL_PRICING has for these ids.
+  "gemini-web": Object.fromEntries([
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-3.8-flash",
+    "gemini-3.7-flash",
+    "gemini-4-neon",
+    "gemini-3.1-pro",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.6-flash-thinking",
+    "gemini-3.5-flash-lite-thinking",
+    "gemini-4-hydrogen-thinking",
+    "gemini-3.8-flash-thinking",
+    "gemini-3.7-flash-thinking",
+    "gemini-4-neon-thinking",
+    "gemini-3.1-pro-thinking",
+    "gemini-4-argon-thinking",
+    "gemini-4-argon-thinking-medium",
+    "gemini-image",
+    "gemini-gif",
+    "gemini-video",
+    "gemini-music",
+    "gemini-canvas",
+  ].map((id) => [id, ZERO_PRICING])),
   minimax: minimaxApiPricing,
   "minimax-cn": minimaxApiPricing,
   // GitHub Copilot (gh) — explicit override, matches canonical gpt-5.3-codex rate
@@ -452,6 +479,10 @@ export function getPricingForModel(provider, model) {
   if (provider && PROVIDER_PRICING[provider]?.[model]) {
     return PROVIDER_PRICING[provider][model];
   }
+
+  // Self-hosted free provider: passthrough ids the static list predates
+  // are still $0 — the user's own gemini-web2api-go server bills nothing.
+  if (provider === "gemini-web") return ZERO_PRICING;
 
   // 2. Free namespaces bill $0 regardless of the model name behind them.
   if (isFreeModel(model)) return ZERO_PRICING;

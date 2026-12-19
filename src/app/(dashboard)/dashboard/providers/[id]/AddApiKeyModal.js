@@ -13,12 +13,14 @@ const BULK_PLACEHOLDER = `name1|sk-key1\nname2|sk-key2\nsk-key-only-auto-named`;
 export default function AddApiKeyModal({ isOpen, provider, providerName, isCompatible, isAnthropic, authType, authHint, website, proxyPools, error, existingNames, onSave, onBulkDone, onClose }) {
   const NONE_PROXY_POOL_VALUE = "__none__";
   const isOllamaLocal = provider === "ollama-local";
+  // Self-hosted gemini-web2api-go server: host URL + its sk-gemini-… key.
+  const isGeminiWeb = provider === "gemini-web";
   const isCookie = authType === "cookie";
   const isXaiApiKey = provider === "xai" && !isCookie;
   const credentialLabel = isCookie ? "Cookie Value" : provider === "qoder" || provider === "qoder-cn" ? "Personal Access Token (PAT)" : "API Key";
   const credentialPlaceholder = isCookie
     ? (provider === "grok-web" ? "sso=xxxxx... or just the raw value" : "eyJhbGciOi...")
-    : (isXaiApiKey ? "xai-..." : provider === "qoder" || provider === "qoder-cn" ? "pt-..." : "");
+    : (isXaiApiKey ? "xai-..." : isGeminiWeb ? "sk-gemini-..." : provider === "qoder" || provider === "qoder-cn" ? "pt-..." : "");
 
   const isAzure = provider === "azure";
   const isCloudflareAi = provider === "cloudflare-ai";
@@ -38,7 +40,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
     defaultModel: "",
     priority: 1,
     proxyPoolId: NONE_PROXY_POOL_VALUE,
-    ollamaHostUrl: "",
+    hostUrl: "",
   });
   const [azureData, setAzureData] = useState({
     azureEndpoint: "",
@@ -107,8 +109,8 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
   const [bulkResult, setBulkResult] = useState(null); // { success, failed }
 
   const buildProviderSpecificData = () => {
-    if (isOllamaLocal && formData.ollamaHostUrl.trim()) {
-      return { baseUrl: formData.ollamaHostUrl.trim() };
+    if ((isOllamaLocal || isGeminiWeb) && formData.hostUrl.trim()) {
+      return { baseUrl: formData.hostUrl.trim() };
     }
     if (isAzure) {
       return {
@@ -311,22 +313,24 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
           label="Name"
           value={formData.name}
           onChange={(e) => setFormData({ ...formData, name: e.target.value })}
-          placeholder={isOllamaLocal ? "Ollama Local" : "Production Key"}
+          placeholder={isOllamaLocal ? "Ollama Local" : isGeminiWeb ? "Gemini Web" : "Production Key"}
         />
-        {isOllamaLocal && (
+        {(isOllamaLocal || isGeminiWeb) && (
           <div className="flex gap-2">
             <Input
-              label="Ollama Host URL"
-              value={formData.ollamaHostUrl}
-              onChange={(e) => setFormData({ ...formData, ollamaHostUrl: e.target.value })}
-              placeholder="http://localhost:11434"
+              label={isGeminiWeb ? "Gemini Web Server URL" : "Ollama Host URL"}
+              value={formData.hostUrl}
+              onChange={(e) => setFormData({ ...formData, hostUrl: e.target.value })}
+              placeholder={isGeminiWeb ? "http://localhost:8083" : "http://localhost:11434"}
               className="flex-1"
             />
-            <div className="pt-7">
-              <Button onClick={handleValidate} disabled={validating || saving} variant="secondary">
-                {validating ? "Checking..." : "Check"}
-              </Button>
-            </div>
+            {isOllamaLocal && (
+              <div className="pt-7">
+                <Button onClick={handleValidate} disabled={validating || saving} variant="secondary">
+                  {validating ? "Checking..." : "Check"}
+                </Button>
+              </div>
+            )}
           </div>
         )}
         {provider === "commandcode" && (
@@ -400,6 +404,11 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
         {isOllamaLocal && (
           <p className="text-xs text-text-muted">
             Leave blank to use <code>http://localhost:11434</code>. For remote Ollama, enter the full host URL (e.g. <code>http://192.168.1.10:11434</code>).
+          </p>
+        )}
+        {isGeminiWeb && (
+          <p className="text-xs text-text-muted">
+            Leave blank to use <code>http://localhost:8083</code>. Run gemini-web2api-go yourself, then paste its <code>sk-gemini-…</code> key from its admin panel above. Add a Google account cookie in that panel to unlock login/paid models.
           </p>
         )}
         {validationResult && (

@@ -152,6 +152,7 @@ export async function handleVideoProxyCore({
   provider,
   action = null,
   requestId = null,
+  content = false,
   rawBody = null,
   contentType = null,
   idempotencyKey = null,
@@ -204,7 +205,7 @@ export async function handleVideoProxyCore({
   const doFetch = async () => {
     const plan = adapter
       ? await adapter.buildRequest({
-          config, action, requestId, rawBody, contentType, idempotencyKey, credentials, log,
+          config, action, requestId, content, rawBody, contentType, idempotencyKey, credentials, log,
           token: credentials?.accessToken || credentials?.apiKey,
         })
       : defaultPlan();
@@ -263,6 +264,21 @@ export async function handleVideoProxyCore({
     }
   }
 
+  // Binary download (GET /videos/{id}/content): stream the mp4 bytes back
+  // untouched; only errors are JSON text.
+  if (content && upstream.ok) {
+    return {
+      success: true,
+      response: new Response(upstream.body, {
+        status: upstream.status,
+        headers: {
+          "Content-Type": upstream.headers.get("content-type") || "video/mp4",
+          "Access-Control-Allow-Origin": "*",
+        },
+      }),
+    };
+  }
+
   const bodyText = await upstream.text().catch(() => "");
 
   if (!upstream.ok) {
@@ -276,7 +292,7 @@ export async function handleVideoProxyCore({
   let outType = upstream.headers.get("content-type") || "application/json";
   if (adapter?.transformResponse) {
     try {
-      outBody = JSON.stringify(adapter.transformResponse(JSON.parse(bodyText)));
+      outBody = JSON.stringify(adapter.transformResponse(JSON.parse(bodyText), { provider, action, requestId, credentials }));
       outType = "application/json";
     } catch {
       // Non-JSON or unexpected shape — fall back to the raw upstream body.

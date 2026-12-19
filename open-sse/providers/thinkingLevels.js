@@ -42,6 +42,11 @@ const CLAUDE_NO_XHIGH = ["none", "low", "medium", "high", "max"];
 const AG_CLAUDE_5_5_LEVELS = ["low", "medium", "high", "max"];
 // Model-name pattern overrides (glob, first match wins) — more precise than format default.
 const PATTERN_THINKING = [
+  // Gemini Web (gemini-web2api-go) maps reasoning_effort itself:
+  // none/minimal/low = plain model, medium = model name decides,
+  // high/xhigh = -thinking variant. The paid-API gemini patterns below
+  // (no none/minimal) do not apply to this provider.
+  { provider: "gemini-web", pattern: "*gemini*", levels: L.openai },
   // Gemini 4 Neon & Hydrogen support xhigh in addition to low/medium/high (no minimal/none).
   { pattern: "*gemini-4-neon*", levels: ["low", "medium", "high", "xhigh"] },
   { pattern: "*gemini-4-hydrogen*", levels: ["low", "medium", "high", "xhigh"] },

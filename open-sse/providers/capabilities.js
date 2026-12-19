@@ -260,7 +260,44 @@ const DEVIN_CLI_GPT_CAPS = { vision: true, reasoning: true, search: true, thinki
 /**
  * Provider-specific capability overrides. Keyed by provider alias/id.
  */
+
+// Gemini Web (gemini-web2api-go): the web app behind an OpenAI-shaped API.
+// Overrides the *gemini* patterns, which describe the paid Gemini API
+// (1M context, gemini-level thinking, audio input) — none of that holds
+// here: context is ~110k anonymous/free (400 above ~90k), thinking is
+// selected by model id / reasoning_effort, input_audio is a 400, and
+// vision/video/file input need a Google cookie in the server's pool.
+// reasoning is true on every text model: -thinking ids always think, and
+// plain ids switch via reasoning_effort (high/xhigh upstream).
+const GEMINI_WEB_TEXT_MODELS = [
+  "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen",
+  "gemini-3.8-flash", "gemini-3.7-flash", "gemini-4-neon", "gemini-3.1-pro",
+  "gemini-4-carbon", "gemini-4-argon",
+];
+const GEMINI_WEB_THINKING_MODELS = [
+  "gemini-3.6-flash-thinking", "gemini-3.5-flash-lite-thinking",
+  "gemini-4-hydrogen-thinking", "gemini-3.8-flash-thinking",
+  "gemini-3.7-flash-thinking", "gemini-4-neon-thinking",
+  "gemini-3.1-pro-thinking", "gemini-4-argon-thinking",
+  "gemini-4-argon-thinking-medium",
+];
+const geminiWebCaps = (extra = {}) => ({
+  tools: true, vision: true, pdf: true, videoInput: true, audioInput: false,
+  search: true, reasoning: true, thinkingFormat: "openai",
+  contextWindow: 110000, maxOutput: 65536, ...extra,
+});
+const GEMINI_WEB_CAPABILITIES = Object.fromEntries([
+  ...GEMINI_WEB_TEXT_MODELS.map((id) => [id, geminiWebCaps()]),
+  ...GEMINI_WEB_THINKING_MODELS.map((id) => [id, geminiWebCaps({ reasoning: true })]),
+  ["gemini-image", geminiWebCaps({ imageOutput: true, tools: false, reasoning: false })],
+  ["gemini-gif", geminiWebCaps({ imageOutput: true, tools: false, reasoning: false })],
+  ["gemini-video", geminiWebCaps({ tools: false, reasoning: false })],
+  ["gemini-music", geminiWebCaps({ audioOutput: true, tools: false, reasoning: false })],
+  ["gemini-canvas", geminiWebCaps({ tools: false, reasoning: false })],
+]);
+
 export const PROVIDER_CAPABILITIES = {
+  "gemini-web": GEMINI_WEB_CAPABILITIES,
   minimax: {
     "MiniMax-M4": { tools: true, vision: true, reasoning: true, thinkingFormat: "claude-adaptive", thinkingCanDisable: false, contextWindow: 1000000, maxOutput: 262144 },
   },

@@ -29,7 +29,8 @@ export function normalizeProviderSpecificData(provider, body = {}, providerSpeci
     ? { ...providerSpecificData }
     : {};
 
-  if (provider === "ollama-local") {
+  // Self-hosted providers whose connection carries a custom server host.
+  if (provider === "ollama-local" || provider === "gemini-web") {
     const baseUrl = (
       next.baseUrl ||
       body.baseUrl ||

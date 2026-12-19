@@ -4,6 +4,7 @@
  * minimax, perplexity.
  */
 import { PROVIDER_MEDIA } from "../../providers/index.js";
+import { resolveGeminiWebHost } from "../../config/providers.js";
 import { ANTIGRAVITY_IDE_USER_AGENT } from "../../providers/shared.js";
 
 // Default search model + endpoint derive from registry searchViaChat (single source)
@@ -346,6 +347,35 @@ const CHAT_SEARCH_CONFIG = {
     }
   },
 
+  // Gemini Web: search grounding is built into every chat model on the
+  // gemini-web2api-go server; sources come back as markdown links in the
+  // answer text (there is no structured citation field upstream).
+  "gemini-web": {
+    endpoint: (model, credentials) => `${resolveGeminiWebHost(credentials)}/v1/chat/completions`,
+    timeoutMs: 120000,
+    buildBody: (query, model) => ({
+      model: model || "gemini-3.6-flash",
+      messages: [{ role: "user", content: query }]
+    }),
+    buildHeaders: (token) => ({
+      "Content-Type": "application/json",
+      "Authorization": `Bearer ${token}`
+    }),
+    extractAnswer: (data) => {
+      const text = data?.choices?.[0]?.message?.content || "";
+      const citations = [];
+      const seen = new Set();
+      for (const match of String(text).matchAll(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g)) {
+        const url = match[2];
+        if (seen.has(url)) continue;
+        seen.add(url);
+        citations.push({ url, title: match[1].trim() });
+      }
+      const tokens = data?.usage?.total_tokens || 0;
+      return { text, citations, tokens };
+    }
+  },
+
   perplexity: {
     endpoint: () => searchEndpoint("perplexity"),
     buildBody: (query, model) => ({
@@ -469,12 +499,12 @@ export async function handleChatSearch({
       ? Math.floor(maxResults)
       : DEFAULT_MAX_RESULTS;
   const useModel = model || searchModel(provider);
-  const url = cfg.endpoint(useModel);
+  const url = cfg.endpoint(useModel, credentials);
   const body = cfg.buildBody(query, useModel, credentials);
   const headers = cfg.buildHeaders(token);
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), cfg.timeoutMs || REQUEST_TIMEOUT_MS);
 
   let upstreamStart = Date.now();
   let resp;
