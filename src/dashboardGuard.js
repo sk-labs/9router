@@ -39,6 +39,9 @@ const PUBLIC_PREFIXES = ["/v1", "/v1beta", "/api/v1", "/api/v1beta", "/codex", "
 
 // Always require JWT token regardless of requireLogin setting
 const ALWAYS_PROTECTED = [
+  // Built-in Gemini Web sidecar: spawns a process and accepts Google
+  // account cookies — never expose without dashboard auth.
+  "/api/gemini-web",
   "/api/shutdown",
   "/api/settings/database",
   "/api/version/shutdown",

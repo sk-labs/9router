@@ -58,7 +58,12 @@ export async function initializeApp() {
         try { removeAllDNSEntriesSync(); } catch { /* best effort */ }
         try { killAllBridges(); } catch { /* best effort */ }
         killCloudflared();
-        process.exit();
+        // Built-in Gemini Web sidecar dies with 9Router.
+        import("@/lib/geminiWeb/manager.js")
+          .then(({ stopGeminiWebSidecar }) => stopGeminiWebSidecar())
+          .catch(() => {})
+          .finally(() => process.exit());
+        setTimeout(() => process.exit(), 4000).unref?.();
       };
       process.on("SIGINT", cleanup);
       process.on("SIGTERM", cleanup);
@@ -112,6 +117,14 @@ async function runHeavyStartup() {
       .then(({ startQuotaAutoPing }) => startQuotaAutoPing())
       .catch((e) => console.log("[AutoPing] scheduler start failed:", e.message));
   }
+
+  // Built-in Gemini Web sidecar (gemini-web2api-go): downloads on first
+  // run, auto-starts with 9Router, and keeps its provider connection in
+  // sync. Users only add Google cookies in the Gemini Web provider page.
+  // GEMINI_WEB_SIDECAR=0 or the dashboard toggle disables it.
+  import("@/lib/geminiWeb/manager.js")
+    .then(({ startGeminiWebSidecar }) => startGeminiWebSidecar())
+    .catch((e) => console.log("[GeminiWeb] sidecar start failed:", e.message));
 
   // Proactive OAuth token refresh (e.g. grok-cli ~6h TTL). Module is idempotent
   // and also started from custom-server.js when that entry is used.

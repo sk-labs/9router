@@ -24,6 +24,7 @@ import AddCustomModelModal from "./AddCustomModelModal";
 import BulkImportCodexModal from "./BulkImportCodexModal";
 import BulkImportGrokCliModal from "./BulkImportGrokCliModal";
 import CustomConfigCard from "./CustomConfigCard";
+import GeminiWebCard from "./GeminiWebCard";
 import AutoPingScheduleModal from "./AutoPingScheduleModal";
 import WebLoginButton, { WEB_LOGIN_PROVIDERS } from "../components/WebLoginButton.js";
 import MinimaxLeaseButton from "../components/MinimaxLeaseButton.js";
@@ -1504,6 +1505,10 @@ export default function ProviderDetailPage() {
             </a>
           )}
         </div>
+      )}
+
+      {providerId === "gemini-web" && (
+        <GeminiWebCard onConnectionChanged={fetchConnections} />
       )}
 
       {isCompatible && providerNode && (

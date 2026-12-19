@@ -40,7 +40,7 @@ export default {
     textIcon: "GW",
     website: "https://github.com/zexadev/gemini-web2api-go",
     notice: {
-      text: "Free Gemini web access via your own gemini-web2api-go server (default http://localhost:8083). Paste that server's sk-gemini-… API key from its admin panel — no Google API key needed. Anonymous servers serve gemini-3.6-flash and gemini-3.5-flash-lite; add a Google account cookie in the server's Cookie pool to unlock 4 Hydrogen, thinking, image/music/canvas, and (paid account) 4 Neon / 4 Carbon / video.",
+      text: "Built in — 9Router runs the Gemini Web engine (gemini-web2api-go) itself and creates the connection automatically. Just add a Google account cookie below to unlock 4 Hydrogen, thinking, image/music/canvas, and (paid account) 4 Neon / 4 Carbon / video. Without cookies, gemini-3.6-flash and gemini-3.5-flash-lite work anonymously. No Google API key needed.",
     },
   },
   category: "freeTier",

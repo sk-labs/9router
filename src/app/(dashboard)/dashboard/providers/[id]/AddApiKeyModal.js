@@ -408,7 +408,7 @@ export default function AddApiKeyModal({ isOpen, provider, providerName, isCompa
         )}
         {isGeminiWeb && (
           <p className="text-xs text-text-muted">
-            Leave blank to use <code>http://localhost:8083</code>. Run gemini-web2api-go yourself, then paste its <code>sk-gemini-…</code> key from its admin panel above. Add a Google account cookie in that panel to unlock login/paid models.
+            Optional — only for an external gemini-web2api-go server you run yourself. The built-in engine needs no connection here; just add cookies on the provider page.
           </p>
         )}
         {validationResult && (
